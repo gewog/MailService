@@ -1,0 +1,43 @@
+services:
+  rabbitmq:
+    image: rabbitmq:3-management-alpine
+    container_name: mailservice-rabbitmq
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+    mem_limit: 256m
+    memswap_limit: 256m
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+
+  mailservice:
+    build: .
+    container_name: mailservice-consumer
+    deploy:
+      resources:
+        limits:
+          memory: 192M
+    mem_limit: 192m
+    memswap_limit: 192m
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672/
+      MAIL_EXCHANGE: mail.notifications
+      MAIL_QUEUE: mail.send
+      MAIL_ROUTING_KEY: email.send
+      LOG_LEVEL: INFO
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    restart: unless-stopped
