@@ -1,118 +1,145 @@
-"""RabbitMQ consumer for mail notifications."""
+"""Kafka consumer for mail notifications."""
 
 from __future__ import annotations
 
 import json
 import logging
+from typing import TYPE_CHECKING
 
-import aio_pika
-from aio_pika import ExchangeType, IncomingMessage
-from aio_pika.abc import AbstractChannel, AbstractRobustConnection
+from aiokafka import AIOKafkaConsumer
 
 from mailservice.application.email_service import EmailApplicationService
 from mailservice.config.settings import Settings, setting
 from mailservice.infrastructure.smtp.client import EmailDeliveryError
 
+if TYPE_CHECKING:
+    from aiokafka.structs import ConsumerRecord
+
 logger = logging.getLogger(__name__)
 
 
-async def declare_topology(
-    channel: AbstractChannel,
-    settings: Settings,
-) -> aio_pika.abc.AbstractQueue:
-    """Declare exchange, queue and binding (idempotent)."""
-    exchange = await channel.declare_exchange(
-        settings.mail_exchange,
-        ExchangeType.DIRECT,
-        durable=True,
-    )
-    queue = await channel.declare_queue(settings.mail_queue, durable=True)
-    await queue.bind(exchange, routing_key=settings.mail_routing_key)
-    logger.info(
-        "Topology ready: exchange=%s queue=%s routing_key=%s",
-        settings.mail_exchange,
-        settings.mail_queue,
-        settings.mail_routing_key,
-    )
-    return queue
+def correlation_id_from_headers(
+    headers: list[tuple[str, bytes]] | None,
+) -> str | None:
+    """Extract correlation_id from Kafka message headers."""
+    if not headers:
+        return None
+    for key, value in headers:
+        if key == "correlation_id" and value is not None:
+            return value.decode("utf-8")
+    return None
+
+
+def correlation_id_from_payload(payload: dict[str, object]) -> str | None:
+    """Extract correlation_id from a parsed JSON payload."""
+    correlation_id = payload.get("correlation_id")
+    if correlation_id is None:
+        return None
+    return str(correlation_id)
+
+
+def resolve_correlation_id(
+    message: ConsumerRecord,
+    payload: dict[str, object] | None = None,
+) -> str | None:
+    """Resolve correlation_id from headers first, then JSON payload."""
+    correlation_id = correlation_id_from_headers(message.headers)
+    if correlation_id is not None:
+        return correlation_id
+    if payload is not None:
+        return correlation_id_from_payload(payload)
+    return None
 
 
 async def _handle_message(
-    message: IncomingMessage,
+    message: ConsumerRecord,
     email_service: EmailApplicationService,
+    consumer: AIOKafkaConsumer,
 ) -> None:
-    correlation_id = message.correlation_id
-    delivery_tag = message.delivery_tag
+    offset = message.offset
+    partition = message.partition
+    correlation_id: str | None = None
     try:
-        payload = json.loads(message.body.decode("utf-8"))
+        payload = json.loads(message.value.decode("utf-8"))
         if not isinstance(payload, dict):
             raise ValueError("Message body must be a JSON object")
 
+        correlation_id = resolve_correlation_id(message, payload)
         logger.info(
-            "Received message delivery_tag=%s correlation_id=%s type=%s",
-            delivery_tag,
+            "Received message topic=%s partition=%s offset=%s correlation_id=%s type=%s",
+            message.topic,
+            partition,
+            offset,
             correlation_id,
             payload.get("type"),
         )
         email_service.handle_payload(payload)
-        await message.ack()
+        await consumer.commit()
         logger.info(
-            "Message acknowledged delivery_tag=%s correlation_id=%s",
-            delivery_tag,
+            "Offset committed topic=%s partition=%s offset=%s correlation_id=%s",
+            message.topic,
+            partition,
+            offset,
             correlation_id,
         )
     except (json.JSONDecodeError, ValueError, TypeError) as exc:
+        correlation_id = resolve_correlation_id(message)
         logger.error(
-            "Invalid message payload delivery_tag=%s error=%s body=%r",
-            delivery_tag,
+            "Invalid message payload topic=%s partition=%s offset=%s error=%s body=%r",
+            message.topic,
+            partition,
+            offset,
             exc,
-            message.body[:500],
+            message.value[:500],
         )
-        await message.reject(requeue=False)
+        await consumer.commit()
+        logger.info(
+            "Skipped poison message, offset committed topic=%s partition=%s offset=%s",
+            message.topic,
+            partition,
+            offset,
+        )
     except EmailDeliveryError:
         logger.exception(
-            "Transient SMTP failure, requeueing delivery_tag=%s correlation_id=%s",
-            delivery_tag,
+            "Transient SMTP failure, offset not committed topic=%s partition=%s offset=%s correlation_id=%s",
+            message.topic,
+            partition,
+            offset,
             correlation_id,
         )
-        await message.nack(requeue=True)
     except Exception:
         logger.exception(
-            "Unexpected error processing delivery_tag=%s correlation_id=%s",
-            delivery_tag,
+            "Unexpected error processing topic=%s partition=%s offset=%s correlation_id=%s",
+            message.topic,
+            partition,
+            offset,
             correlation_id,
         )
-        await message.nack(requeue=True)
 
 
 async def run_consumer(settings: Settings | None = None) -> None:
-    """Connect to RabbitMQ and consume mail jobs until interrupted."""
+    """Connect to Kafka and consume mail jobs until interrupted."""
     cfg = settings or setting
     email_service = EmailApplicationService(cfg)
 
-    logger.info("Connecting to RabbitMQ at %s", _safe_amqp_url(cfg.rabbitmq_url))
-    connection: AbstractRobustConnection = await aio_pika.connect_robust(
-        cfg.rabbitmq_url,
+    logger.info(
+        "Connecting to Kafka at %s topic=%s group_id=%s",
+        cfg.kafka_bootstrap_servers,
+        cfg.mail_topic,
+        cfg.kafka_consumer_group_id,
+    )
+    consumer = AIOKafkaConsumer(
+        cfg.mail_topic,
+        bootstrap_servers=cfg.kafka_bootstrap_servers,
+        group_id=cfg.kafka_consumer_group_id,
+        enable_auto_commit=False,
     )
 
-    async with connection:
-        channel = await connection.channel()
-        await channel.set_qos(prefetch_count=1)
-        queue = await declare_topology(channel, cfg)
-
-        logger.info("Waiting for mail messages on queue=%s", cfg.mail_queue)
-
-        async with queue.iterator() as queue_iter:
-            async for message in queue_iter:
-                await _handle_message(message, email_service)
-
-
-def _safe_amqp_url(url: str) -> str:
-    """Hide credentials in logs."""
-    if "@" not in url:
-        return url
-    scheme, rest = url.split("://", 1)
-    if "@" in rest:
-        _, host = rest.rsplit("@", 1)
-        return f"{scheme}://***@{host}"
-    return url
+    await consumer.start()
+    try:
+        logger.info("Waiting for mail messages on topic=%s", cfg.mail_topic)
+        async for message in consumer:
+            await _handle_message(message, email_service, consumer)
+    finally:
+        await consumer.stop()
+        logger.info("Kafka consumer stopped")

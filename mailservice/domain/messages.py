@@ -1,4 +1,4 @@
-"""Message contract shared with PomodoroTime via RabbitMQ."""
+"""Message contract shared with PomodoroTime via Kafka."""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ MailMessage = Annotated[
 
 
 class IncomingMailEnvelope(BaseModel):
-    """Validated RabbitMQ payload."""
+    """Validated Kafka mail job payload."""
 
     message: MailMessage
 

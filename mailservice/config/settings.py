@@ -16,10 +16,9 @@ _ENV_FILE_PATHS = (str(_ENV_FILE),) if _ENV_FILE.exists() else (str(_ENV_EXAMPLE
 class Settings(BaseSettings):
     """MailService configuration loaded from environment variables."""
 
-    rabbitmq_url: str = "amqp://guest:guest@localhost:5672/"
-    mail_exchange: str = "mail.notifications"
-    mail_queue: str = "mail.send"
-    mail_routing_key: str = "email.send"
+    kafka_bootstrap_servers: str = "localhost:9092"
+    mail_topic: str = "mail.send"
+    kafka_consumer_group_id: str = "mailservice-consumer"
 
     email_enabled: bool = True
     smtp_from_email: str = ""

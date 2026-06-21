@@ -1,8 +1,8 @@
 # MailService
 
-MailService — фоновый микросервис для отправки email по событиям из RabbitMQ. Является частью экосистемы **PomodoroTime**: API публикует задачи на почту, MailService читает очередь и доставляет письма через SMTP.
+MailService — фоновый микросервис для отправки email по событиям из Kafka. Является частью экосистемы **PomodoroTime**: API публикует задачи на почту, MailService читает топик и доставляет письма через SMTP.
 
-HTTP-интерфейса нет — сервис работает только как RabbitMQ consumer.
+HTTP-интерфейса нет — сервис работает только как Kafka consumer.
 
 ## Цель проекта
 
@@ -13,7 +13,7 @@ HTTP-интерфейса нет — сервис работает только 
 ## Технологический стек
 
 - Python 3.13
-- RabbitMQ + aio-pika (consumer)
+- Kafka + aiokafka (consumer)
 - Pydantic / pydantic-settings (контракт сообщений и конфигурация)
 - smtplib + SMTPS (отправка через Yandex и другие SMTP-серверы)
 - Poetry (управление зависимостями)
@@ -24,10 +24,10 @@ HTTP-интерфейса нет — сервис работает только 
 
 Поток обработки:
 
-`RabbitMQ → consumer → EmailApplicationService → MailClient → SMTP`
+`Kafka (topic mail.send) → consumer → EmailApplicationService → MailClient → SMTP`
 
 ```
-Очередь mail.send
+Топик mail.send
     → consumer._handle_message()
     → EmailApplicationService.handle_payload()
     → IncomingMailEnvelope.from_payload()  (валидация)
@@ -41,7 +41,7 @@ HTTP-интерфейса нет — сервис работает только 
 |------|------------|
 | `mailservice/domain/messages.py` | Контракт JSON-сообщений (Pydantic) |
 | `mailservice/application/email_service.py` | Бизнес-логика: валидация и маршрутизация по типу письма |
-| `mailservice/infrastructure/messaging/consumer.py` | aio-pika consumer, топология RabbitMQ |
+| `mailservice/infrastructure/messaging/consumer.py` | aiokafka consumer |
 | `mailservice/infrastructure/smtp/client.py` | SMTP-клиент (SMTPS) |
 | `mailservice/config/settings.py` | Настройки из `.env` / `.env.example` |
 | `main.py` | Точка входа |
@@ -49,7 +49,9 @@ HTTP-интерфейса нет — сервис работает только 
 
 ## Контракт сообщений
 
-Сообщения приходят в очередь как JSON. Поддерживаются два типа:
+Сообщения публикуются в Kafka как JSON (value). PomodoroTime также передаёт `correlation_id` в Kafka headers.
+
+Поддерживаются два типа:
 
 ### Welcome email
 
@@ -79,26 +81,30 @@ HTTP-интерфейса нет — сервис работает только 
 }
 ```
 
-### Топология RabbitMQ
+### Топология Kafka
 
 Настройки **должны совпадать** с PomodoroTime:
 
 | Переменная | Значение по умолчанию |
 |------------|----------------------|
-| `MAIL_EXCHANGE` | `mail.notifications` |
-| `MAIL_QUEUE` | `mail.send` |
-| `MAIL_ROUTING_KEY` | `email.send` |
+| `KAFKA_BOOTSTRAP_SERVERS` | `localhost:9092` |
+| `MAIL_TOPIC` | `mail.send` |
+| `KAFKA_CONSUMER_GROUP_ID` | `mailservice-consumer` |
 
-Consumer при старте объявляет exchange, queue и binding (идемпотентно).
+Consumer подписывается на топик `MAIL_TOPIC` в consumer group `KAFKA_CONSUMER_GROUP_ID`. Топик создаётся автоматически при первой публикации из PomodoroTime (или вручную через `kafka-topics.sh`).
 
 ### Поведение при ошибках
 
+Consumer использует `enable_auto_commit=False` и коммитит offset вручную:
+
 | Ситуация | Действие |
 |----------|----------|
-| Невалидный JSON или неизвестный `type` | `reject` (без requeue) |
-| Ошибка SMTP (временная) | `nack` с requeue |
-| `EMAIL_ENABLED=false` | сообщение обрабатывается, SMTP не вызывается |
-| SMTP не настроен | `EmailDeliveryError`, requeue |
+| Невалидный JSON или неизвестный `type` | commit offset (пропуск «ядовитого» сообщения) |
+| Ошибка SMTP (временная) | offset **не** коммитится — сообщение будет повторно доставлено |
+| `EMAIL_ENABLED=false` | сообщение обрабатывается, SMTP не вызывается, offset коммитится |
+| SMTP не настроен | `EmailDeliveryError`, offset не коммитится (retry) |
+
+`correlation_id` извлекается из Kafka headers (`correlation_id`) или из поля JSON payload.
 
 ---
 
@@ -106,13 +112,13 @@ Consumer при старте объявляет exchange, queue и binding (ид
 
 ```
 PomodoroTime API
-    → NotificationService
-    → RabbitMQ (очередь mail.send)
+    → NotificationService / MailPublisher
+    → Kafka (топик mail.send)
     → MailService consumer
     → SMTP
 ```
 
-PomodoroTime **не содержит** SMTP-настроек — только публикует задачи в RabbitMQ.
+PomodoroTime **не содержит** SMTP-настроек — только публикует задачи в Kafka.
 
 > Совместный запуск обоих сервисов описан в [`../PomodoroTime/README-WORKSPACE.md`](../PomodoroTime/README-WORKSPACE.md).
 
@@ -124,13 +130,13 @@ PomodoroTime **не содержит** SMTP-настроек — только п
 
 - Python 3.13
 - [Poetry](https://python-poetry.org/)
-- RabbitMQ (локально или в Docker)
+- Kafka (локально или через `PomodoroTime/docker-compose.yml`)
 - SMTP-аккаунт (например, Yandex с паролем приложения «Почта»)
 
 ### 1) Установка зависимостей
 
 ```powershell
-cd MailService
+cd MailServiceGlobal
 poetry install
 ```
 
@@ -143,10 +149,9 @@ copy .env.example .env
 Заполните `.env`:
 
 ```env
-RABBITMQ_URL=amqp://guest:guest@localhost:5672/
-MAIL_EXCHANGE=mail.notifications
-MAIL_QUEUE=mail.send
-MAIL_ROUTING_KEY=email.send
+KAFKA_BOOTSTRAP_SERVERS=localhost:9092
+MAIL_TOPIC=mail.send
+KAFKA_CONSUMER_GROUP_ID=mailservice-consumer
 
 EMAIL_ENABLED=true
 SMTP_FROM_EMAIL=ваш@yandex.ru
@@ -157,21 +162,29 @@ SMTP_PASSWORD=пароль_приложения
 LOG_LEVEL=INFO
 ```
 
-### 3) RabbitMQ
+### 3) Kafka
 
-Если RabbitMQ ещё не запущен:
+Kafka поднимается из compose PomodoroTime:
 
 ```powershell
-docker run -d --name rabbitmq -p 5672:5672 -p 15672:15672 rabbitmq:3-management-alpine
+cd ..\Pomodoro\PomodoroTime
+docker compose up -d kafka
 ```
 
-Management UI: http://localhost:15672 (`guest` / `guest`)
+Broker доступен на `localhost:9092`. Management UI не требуется — достаточно CLI или публикации из PomodoroTime.
 
-> **Важно:** нужен **один** экземпляр RabbitMQ на машине. Не поднимайте RabbitMQ одновременно из `PomodoroTime/docker-compose.yml` и `MailService/docker-compose.yml` — будет конфликт порта `5672`.
+> **Важно:** нужен **один** экземпляр Kafka на машине. Используйте Kafka из `PomodoroTime/docker-compose.yml`; сервис `rabbitmq` в MailService compose закомментирован (legacy).
+
+Проверка, что брокер жив:
+
+```powershell
+docker exec pomodoro-kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list
+```
 
 ### 4) Запуск consumer
 
 ```powershell
+cd MailServiceGlobal
 poetry run python main.py
 ```
 
@@ -185,7 +198,8 @@ poetry run mailservice
 
 ```
 Starting MailService consumer
-Waiting for mail messages on queue=mail.send
+Connecting to Kafka at localhost:9092 topic=mail.send group_id=mailservice-consumer
+Waiting for mail messages on topic=mail.send
 ```
 
 ---
@@ -198,10 +212,11 @@ docker compose up -d
 
 | Сервис | Назначение | Порт |
 |--------|------------|------|
-| `rabbitmq` | Брокер сообщений | AMQP `5672`, UI `15672` |
-| `mailservice` | Consumer | — |
+| `mailservice` | Kafka consumer | — |
 
-Для dev рекомендуется поднимать RabbitMQ из compose PomodoroTime, а MailService запускать локально через Poetry — так проще отлаживать оба сервиса вместе.
+Kafka **не** включён в этот compose — он запускается в `PomodoroTime/docker-compose.yml`. Контейнер MailService подключается к брокеру через `host.docker.internal:9092` (см. `extra_hosts` в `docker-compose.yml`).
+
+Для dev рекомендуется поднимать Kafka из compose PomodoroTime, а MailService запускать локально через Poetry — так проще отлаживать оба сервиса вместе.
 
 ---
 
@@ -213,21 +228,33 @@ docker compose up -d
 poetry run pytest tests -v
 ```
 
-### Ручная проверка через RabbitMQ Management
+### Ручная проверка через kafka-console-producer
 
-1. Откройте http://localhost:15672
-2. **Queues** → `mail.send` → **Publish message**
-3. Payload:
+При запущенном Kafka (`pomodoro-kafka`):
+
+```powershell
+docker exec -it pomodoro-kafka /opt/kafka/bin/kafka-console-producer.sh `
+  --bootstrap-server localhost:9092 `
+  --topic mail.send
+```
+
+Введите JSON и нажмите Enter:
 
 ```json
 {"type": "welcome_email", "to": "ваш@email.com", "correlation_id": "test-1"}
 ```
 
-4. В логах MailService: `Email sent successfully`
+В логах MailService: `Email sent successfully` и `Offset committed`.
+
+С headers (как PomodoroTime):
+
+```powershell
+# Публикация с correlation_id в headers — через PomodoroTime API или скрипт на aiokafka
+```
 
 ### Проверка через PomodoroTime
 
-1. Запустите MailService и PomodoroTime (см. `README-WORKSPACE.md`)
+1. Запустите Kafka, MailService и PomodoroTime (см. `README-WORKSPACE.md`)
 2. Зарегистрируйтесь через Yandex OAuth **новым** аккаунтом с email
 3. Лог PomodoroTime: `Published mail message type=welcome_email`
 4. Лог MailService: `Email sent successfully`
@@ -238,10 +265,9 @@ poetry run pytest tests -v
 
 | Переменная | Обязательная | По умолчанию | Описание |
 |------------|--------------|--------------|----------|
-| `RABBITMQ_URL` | нет | `amqp://guest:guest@localhost:5672/` | URL брокера |
-| `MAIL_EXCHANGE` | нет | `mail.notifications` | Exchange |
-| `MAIL_QUEUE` | нет | `mail.send` | Очередь |
-| `MAIL_ROUTING_KEY` | нет | `email.send` | Routing key |
+| `KAFKA_BOOTSTRAP_SERVERS` | нет | `localhost:9092` | Адреса Kafka broker |
+| `MAIL_TOPIC` | нет | `mail.send` | Топик с задачами на почту |
+| `KAFKA_CONSUMER_GROUP_ID` | нет | `mailservice-consumer` | Consumer group |
 | `EMAIL_ENABLED` | нет | `true` | `false` — consumer работает, SMTP не вызывается |
 | `SMTP_FROM_EMAIL` | да* | — | Адрес отправителя |
 | `SMTP_HOST` | нет | `smtp.yandex.ru` | SMTP-сервер |
@@ -251,17 +277,23 @@ poetry run pytest tests -v
 
 \* Обязательны для реальной отправки писем.
 
+### Legacy (RabbitMQ)
+
+Ранее использовались `RABBITMQ_URL`, `MAIL_EXCHANGE`, `MAIL_QUEUE`, `MAIL_ROUTING_KEY`. Они удалены из настроек; см. комментарии в `.env.example`.
+
 ---
 
 ## Частые проблемы
 
 | Проблема | Решение |
 |----------|---------|
-| Порт `5672` занят | Один RabbitMQ; остановите лишний compose/контейнер |
+| `KafkaConnectionError` | Запустите Kafka: `docker compose up -d kafka` в PomodoroTime |
+| Порт `9092` занят | Один брокер Kafka; остановите лишний compose/контейнер |
 | `SMTP authentication failed` | Проверьте `SMTP_FROM_EMAIL`, пароль приложения «Почта» в Yandex ID, доступ IMAP/SMTP в настройках почты |
-| Письмо не уходит | `EMAIL_ENABLED=true`, SMTP заполнен, consumer запущен и подключён к очереди |
-| Сообщения не приходят | Совпадают ли `MAIL_EXCHANGE`, `MAIL_QUEUE`, `MAIL_ROUTING_KEY` с PomodoroTime |
+| Письмо не уходит | `EMAIL_ENABLED=true`, SMTP заполнен, consumer запущен и подключён к топику |
+| Сообщения не приходят | Совпадают ли `KAFKA_BOOTSTRAP_SERVERS` и `MAIL_TOPIC` с PomodoroTime |
 | PomodoroTime не публикует | `MAIL_NOTIFICATIONS_ENABLED=true` в `.env` PomodoroTime |
+| Docker MailService не видит Kafka | Убедитесь, что Kafka на хосте слушает `localhost:9092` и `host.docker.internal` доступен |
 
 ---
 

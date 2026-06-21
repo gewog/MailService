@@ -10,7 +10,7 @@ from mailservice.logging_config import setup_logging
 
 
 def main() -> None:
-    """Start the RabbitMQ consumer loop."""
+    """Start the Kafka consumer loop."""
     setup_logging()
     logger = logging.getLogger(__name__)
     logger.info("Starting MailService consumer")

@@ -1,23 +1,25 @@
+# Kafka runs in PomodoroTime/docker-compose.yml (service: kafka, port 9092).
+# Start it there before running MailService locally or in Docker.
 services:
-  rabbitmq:
-    image: rabbitmq:3-management-alpine
-    container_name: mailservice-rabbitmq
-    deploy:
-      resources:
-        limits:
-          memory: 256M
-    mem_limit: 256m
-    memswap_limit: 256m
-    ports:
-      - "5672:5672"
-      - "15672:15672"
-    healthcheck:
-      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
-      interval: 10s
-      timeout: 5s
-      retries: 10
-      start_period: 10s
-    restart: unless-stopped
+  # rabbitmq:
+  #   image: rabbitmq:3-management-alpine
+  #   container_name: mailservice-rabbitmq
+  #   deploy:
+  #     resources:
+  #       limits:
+  #         memory: 256M
+  #   mem_limit: 256m
+  #   memswap_limit: 256m
+  #   ports:
+  #     - "5672:5672"
+  #     - "15672:15672"
+  #   healthcheck:
+  #     test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+  #     interval: 10s
+  #     timeout: 5s
+  #     retries: 10
+  #     start_period: 10s
+  #   restart: unless-stopped
 
   mailservice:
     build: .
@@ -32,12 +34,10 @@ services:
       - path: .env
         required: false
     environment:
-      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672/
-      MAIL_EXCHANGE: mail.notifications
-      MAIL_QUEUE: mail.send
-      MAIL_ROUTING_KEY: email.send
+      KAFKA_BOOTSTRAP_SERVERS: host.docker.internal:9092
+      MAIL_TOPIC: mail.send
+      KAFKA_CONSUMER_GROUP_ID: mailservice-consumer
       LOG_LEVEL: INFO
-    depends_on:
-      rabbitmq:
-        condition: service_healthy
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     restart: unless-stopped
